@@ -87,6 +87,7 @@ remove)
     fi
     debug "Removing configuration for $iface."
     rm -rf "/run/network/$iface" \
+       "${runtimeroot}/devinfo-${iface}" \
        "${unitdir}/70-${iface}.network" \
        "${unitdir}/70-${iface}.network.d" || true
     ;;

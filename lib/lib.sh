@@ -275,7 +275,7 @@ create_ipv4_aliases() {
     local mac=$2
     local all_addresses secondary_addresses
     subnet_supports_ipv4 "$iface" || return 0
-    if ! all_addresses=$(get_and_validate_imds "$mac" local-ipv4s); then
+    if ! all_addresses=$(get_local_ipv4s "$mac"); then
         debug "unable to get local-ipv4s for ${iface}, skipping"
         return 0
     fi
@@ -296,6 +296,22 @@ AddPrefixRoute=false
 EOF
     done
     _install_and_reload "$work" "$file" true
+}
+
+# local-ipv4s for a MAC, shared between the consumers of one
+# setup_interface pass through ${local_ipv4s_cache} (set and removed by
+# setup_interface). Without a pass cache this is get_and_validate_imds.
+get_local_ipv4s() {
+    local mac=$1 cache="${local_ipv4s_cache:-}" out
+    if [ -n "$cache" ] && [ -s "$cache" ]; then
+        cat "$cache"
+        return 0
+    fi
+    out=$(get_and_validate_imds "$mac" local-ipv4s) || return 1
+    if [ -n "$cache" ]; then
+        { echo "$out" >| "$cache"; } 2>/dev/null || true
+    fi
+    echo "$out"
 }
 
 subnet_supports_ipv4() {
@@ -380,7 +396,12 @@ create_rules() {
     # Every attached ENI has at least its own primary address in
     # local-ipv4s/ipv6s, so an empty response here is always a
     # genuine error or propagation delay, never legitimate.
-    if ! addrs=$(get_and_validate_imds "${ether}" "${local_addr_key}"); then
+    if [ "$family" = 4 ]; then
+        addrs=$(get_local_ipv4s "${ether}") || addrs=""
+    else
+        addrs=$(get_and_validate_imds "${ether}" "${local_addr_key}") || addrs=""
+    fi
+    if [ -z "$addrs" ]; then
         debug "create_rules: unable to get ${local_addr_key} for ${iface}, skipping"
         return 0
     fi
@@ -559,11 +580,28 @@ create_interface_config() {
 # The primary interface is defined as the interface whose MAC address
 # is in the top-level `mac` key.  It will always have device-number 0
 # and network-card 0.  It gets unique treatment in a few areas.
+# The top-level mac never changes for the lifetime of an instance (the
+# primary ENI cannot be detached), so query it once per boot and keep it
+# in the runtime directory. Every interface's setup/refresh would
+# otherwise fetch it several times.
+_get_primary_mac() {
+    local cache="${runtimeroot}/.primary-mac" mac
+    if [ -s "$cache" ]; then
+        cat "$cache"
+        return 0
+    fi
+    mac=$(get_imds mac) || return 1
+    [ -n "$mac" ] || return 1
+    mkdir -p "$runtimeroot"
+    { echo "$mac" >| "${cache}.$$" && mv -f "${cache}.$$" "$cache"; } || true
+    echo "$mac"
+}
+
 _is_primary_interface() {
     local ether default_mac
     ether="$1"
 
-    default_mac=$(get_imds mac)
+    default_mac=$(_get_primary_mac)
     [ "$ether" = "$default_mac" ]
 }
 
@@ -695,12 +733,24 @@ setup_interface() {
     ether=$2
     get_token "$iface"
 
-    network_card=$(_get_network_card "$iface" "$ether")
-    device_number=$(_get_device_number "$iface" "$ether" "$network_card")
-    rc=$?
-    if [ $rc -ne 0 ]; then
-        error "Unable to identify device-number for $iface in IMDS"
-        exit 1
+    # network-card and device-number are fixed for the lifetime of an
+    # attachment. Query them on start and reuse them on refresh, as long as
+    # the interface still has the same MAC. A re-attach always runs start.
+    local devinfo="${runtimeroot}/devinfo-${iface}" cached_mac=""
+    if [ ! -v EC2_IF_INITIAL_SETUP ] && [ -s "$devinfo" ]; then
+        read -r cached_mac network_card device_number < "$devinfo" || cached_mac=""
+    fi
+    if [ "$cached_mac" != "$ether" ]; then
+        network_card=$(_get_network_card "$iface" "$ether")
+        device_number=$(_get_device_number "$iface" "$ether" "$network_card")
+        rc=$?
+        if [ $rc -ne 0 ]; then
+            error "Unable to identify device-number for $iface in IMDS"
+            exit 1
+        fi
+        mkdir -p "$runtimeroot"
+        { echo "$ether $network_card $device_number" >| "${devinfo}.$$" &&
+              mv -f "${devinfo}.$$" "$devinfo"; } || true
     fi
 
     # Newly provisioned resources (new ENI attachments) take some
@@ -715,6 +765,10 @@ setup_interface() {
         local -i changes=0
 
         changes+=$(create_interface_config "$iface" "$device_number" "$network_card" "$ether")
+        # local-ipv4s feeds both the IPv4 policy rules and the address
+        # aliases; the first consumer in a pass caches it for the second.
+        declare -g local_ipv4s_cache="${runtimeroot}/.local-ipv4s-$$"
+        rm -f "$local_ipv4s_cache"
         for family in 4 6; do
             if ! _is_primary_interface "$ether"; then
                 # We only create rules for secondary interfaces so
@@ -732,6 +786,7 @@ setup_interface() {
             fi
         done
         changes+=$(create_ipv4_aliases $iface $ether)
+        rm -f "$local_ipv4s_cache"
 
         if [ ! -v EC2_IF_INITIAL_SETUP ] ||
                [ "$changes" -gt 0 ]; then
